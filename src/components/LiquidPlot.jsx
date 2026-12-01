@@ -29,16 +29,16 @@ export default function LiquidPlot({
   const plotWidth = plot.right - plot.left;
   const plotHeight = plot.bottom - plot.top;
 
-  const colours = [
-    "#2563eb",
-    "#dc2626",
-    "#059669",
-    "#9333ea",
-    "#d97706",
-    "#0891b2",
-    "#be185d",
-    "#4f46e5",
-  ];
+  const labelStyle = {
+    width: 184,
+    height: 60,
+    radius: 5,
+    background: "#ffffff",
+    border: "#dbe3ed",
+    titleSize: 12,
+    detailSize: 11,
+    connectorOpacity: 0.4,
+  };
 
   const curve = useMemo(
     () =>
@@ -55,56 +55,146 @@ export default function LiquidPlot({
       ? curve.diagnostics.ratedCv
       : null;
 
-  const yMaximum = maximumCv !== null ? maximumCv * 1.2 : 1;
+  const cases = useMemo(() => {
+    const colours = [
+      "#2563eb",
+      "#dc2626",
+      "#059669",
+      "#9333ea",
+      "#d97706",
+      "#0891b2",
+      "#be185d",
+      "#4f46e5",
+    ];
 
-  const cases = useMemo(
-    () =>
-      processCaseResults.map((result, index) => {
-        const details = result.technicalDetails ?? {};
-        const strokeDetails = details.strokeDetails ?? {};
+    return processCaseResults.map((result, index) => {
+      const details = result.technicalDetails ?? {};
+      const strokeDetails = details.strokeDetails ?? {};
 
-        const strokePercent = details.strokePercent;
-        const requiredCv = strokeDetails.diagnostics?.requiredCv;
+      const strokePercent = details.strokePercent;
+      const requiredCv = strokeDetails.diagnostics?.requiredCv;
+      const calculatedNoise = result.acoustics?.results?.noiseDBA;
 
-        const plottable =
-          details.strokeStatus === "estimated" &&
-          Number.isFinite(strokePercent) &&
-          strokePercent >= 0 &&
-          strokePercent <= 100 &&
-          Number.isFinite(requiredCv) &&
-          requiredCv >= 0;
+      const noiseDBA = Number.isFinite(calculatedNoise)
+        ? calculatedNoise
+        : null;
 
-        let unavailableReason = "No estimated stroke is available.";
+      const plottable =
+        details.strokeStatus === "estimated" &&
+        Number.isFinite(strokePercent) &&
+        strokePercent >= 0 &&
+        strokePercent <= 100 &&
+        Number.isFinite(requiredCv) &&
+        requiredCv >= 0;
 
-        if (details.strokeStatus === "insufficient-capacity") {
-          unavailableReason = "Required Cv exceeds rated capacity.";
-        } else if (details.strokeStatus === "invalid-geometry") {
-          unavailableReason = "The trim geometry is invalid or incomplete.";
-        } else if (details.strokeStatus === "unsupported") {
-          unavailableReason = "The trim characteristic is unsupported.";
-        } else if (
-          requiredCv === null ||
-          requiredCv === undefined
-        ) {
-          unavailableReason =
-            "No refined Cv and valid stroke pair is available.";
-        }
+      let unavailableReason = "No estimated stroke is available.";
 
-        return {
-          id: result.id,
-          name: result.caseName || `Case ${result.id}`,
-          strokePercent,
-          requiredCv,
-          plottable,
-          unavailableReason,
-          colour: colours[index % colours.length],
-        };
-      }),
-    [processCaseResults]
-  );
+      if (details.strokeStatus === "insufficient-capacity") {
+        unavailableReason = "Required Cv exceeds rated capacity.";
+      } else if (details.strokeStatus === "invalid-geometry") {
+        unavailableReason = "The trim geometry is invalid or incomplete.";
+      } else if (details.strokeStatus === "unsupported") {
+        unavailableReason = "The trim characteristic is unsupported.";
+      } else if (requiredCv === null || requiredCv === undefined) {
+        unavailableReason =
+          "No refined Cv and valid stroke pair is available.";
+      }
+
+      return {
+        id: result.id,
+        name: result.caseName || `Case ${result.id}`,
+        strokePercent,
+        requiredCv,
+        noiseDBA,
+        plottable,
+        unavailableReason,
+        colour: colours[index % colours.length],
+      };
+    });
+  }, [processCaseResults]);
 
   const plottedCases = cases.filter((item) => item.plottable);
   const unavailableCases = cases.filter((item) => !item.plottable);
+
+  // Choose readable Y-axis intervals with at least 5% headroom.
+  const yAxis = useMemo(() => {
+    let highestCv =
+      Number.isFinite(maximumCv) && maximumCv > 0
+        ? maximumCv
+        : 0;
+
+    // Include all displayed curve points and operating points.
+    if (curve.status === "estimated") {
+      for (const point of curve.points) {
+        if (Number.isFinite(point.estimatedCv)) {
+          highestCv = Math.max(highestCv, point.estimatedCv);
+        }
+      }
+    }
+
+    for (const item of cases) {
+      if (item.plottable) {
+        highestCv = Math.max(highestCv, item.requiredCv);
+      }
+    }
+
+    if (highestCv <= 0) {
+      return {
+        maximum: 1,
+        interval: 0.2,
+        ticks: [0, 0.2, 0.4, 0.6, 0.8, 1],
+        decimalPlaces: 1,
+      };
+    }
+
+    const headroom = 1.05;
+    const targetIntervals = 6;
+    const paddedMaximum = highestCv * headroom;
+    const rawInterval = paddedMaximum / targetIntervals;
+
+    const magnitude = Math.pow(
+      10,
+      Math.floor(Math.log10(rawInterval))
+    );
+
+    const normalisedInterval = rawInterval / magnitude;
+    const sensibleSteps = [1, 2, 2.5, 5, 10];
+
+    const chosenStep =
+      sensibleSteps.find(
+        (step) => step >= normalisedInterval - 1e-12
+      ) ?? 10;
+
+    const interval = chosenStep * magnitude;
+    const intervalCount = Math.ceil(
+      paddedMaximum / interval - 1e-12
+    );
+
+    const maximum = Number(
+      (intervalCount * interval).toPrecision(12)
+    );
+
+    const ticks = Array.from(
+      { length: intervalCount + 1 },
+      (_, index) => Number((index * interval).toPrecision(12))
+    );
+
+    // Ensure small intervals and 2.5-based steps remain distinct.
+    const decimalPlaces = Math.max(
+      0,
+      -Math.floor(Math.log10(interval)) +
+        (chosenStep === 2.5 ? 1 : 0)
+    );
+
+    return {
+      maximum,
+      interval,
+      ticks,
+      decimalPlaces,
+    };
+  }, [maximumCv, curve, cases]);
+
+  const yMaximum = yAxis.maximum;
 
   function xScale(strokePercent) {
     return plot.left + (strokePercent / 100) * plotWidth;
@@ -121,6 +211,22 @@ export default function LiquidPlot({
       maximumFractionDigits: digits,
       minimumFractionDigits: 0,
     });
+  }
+
+  function formatAxisTick(value) {
+    return value.toLocaleString("en-GB", {
+      maximumFractionDigits: Math.min(20, yAxis.decimalPlaces),
+      minimumFractionDigits: 0,
+    });
+  }
+
+  function formatNoise(value) {
+    if (!Number.isFinite(value)) return "— dBA";
+
+    return `${value.toLocaleString("en-GB", {
+      minimumFractionDigits: 1,
+      maximumFractionDigits: 1,
+    })} dBA`;
   }
 
   function commitPositions(nextPositions) {
@@ -255,11 +361,6 @@ export default function LiquidPlot({
     });
   }
 
-  /*
-    Include exact operating-point coordinates in the displayed
-    polyline so markers sit on it at the precision of the solver.
-    All other points come from the shared forward characteristic.
-  */
   const curvePath = useMemo(() => {
     if (curve.status !== "estimated") return "";
 
@@ -329,13 +430,7 @@ export default function LiquidPlot({
         }}
       >
         <div>
-          <h2
-            style={{
-              margin: 0,
-              fontSize: 18,
-              fontWeight: 700,
-            }}
-          >
+          <h2 style={{ margin: 0, fontSize: 18, fontWeight: 700 }}>
             Liquid trim characteristic
           </h2>
 
@@ -404,9 +499,9 @@ export default function LiquidPlot({
             role="img"
             aria-label={`Estimated Cv versus total stroke for ${
               trimCode || "the selected trim"
-            }. Deadlift is ${
-              formatNumber(curve.diagnostics.deadliftStrokePercent)
-            } percent of total stroke.`}
+            }. Deadlift is ${formatNumber(
+              curve.diagnostics.deadliftStrokePercent
+            )} percent of total stroke.`}
             style={{
               display: "block",
               width: "100%",
@@ -420,7 +515,9 @@ export default function LiquidPlot({
               Geometry-based hole-trim characteristic or linear
               slotted-trim characteristic. Operating points use
               refined process Cv and the same stroke calculation as
-              the Results panel.
+              the Results panel. Case labels include calculated
+              A-weighted external noise at one metre in dBA where
+              available.
             </desc>
 
             <rect
@@ -470,8 +567,8 @@ export default function LiquidPlot({
               );
             })}
 
-            {Array.from({ length: 7 }, (_, index) => {
-              const cv = (index / 6) * yMaximum;
+            {/* Readable Y-axis intervals instead of fixed divisions. */}
+            {yAxis.ticks.map((cv, index) => {
               const y = yScale(cv);
 
               return (
@@ -491,7 +588,7 @@ export default function LiquidPlot({
                     fill="#64748b"
                     fontSize={12}
                   >
-                    {formatNumber(cv)}
+                    {formatAxisTick(cv)}
                   </text>
                 </g>
               );
@@ -531,22 +628,41 @@ export default function LiquidPlot({
               fill="#475569"
               fontSize={12}
             >
-              Deadlift
+              <tspan
+                x={
+                  xScale(curve.diagnostics.deadliftStrokePercent) + 7
+                }
+              >
+                Deadlift
+              </tspan>
+              <tspan
+                x={
+                  xScale(curve.diagnostics.deadliftStrokePercent) + 7
+                }
+                dy={16}
+              >
+                {formatNumber(
+                  curve.diagnostics.deadliftStrokePercent
+                )}% stroke
+              </tspan>
             </text>
 
             <path
               d={curvePath}
               fill="none"
               stroke="#0f172a"
-              strokeWidth={2.5}
+              strokeWidth={1.5}
               strokeLinejoin="round"
             />
 
             {plottedCases.map((item) => (
               <g key={`marker-${item.id}`}>
                 <title>
-                  {item.name}: Cv {formatNumber(item.requiredCv)},
-                  stroke {formatNumber(item.strokePercent)}%
+                  {`${item.name}: Cv ${formatNumber(
+                    item.requiredCv
+                  )}, stroke ${formatNumber(
+                    item.strokePercent
+                  )}%, ${formatNoise(item.noiseDBA)}`}
                 </title>
 
                 <line
@@ -576,19 +692,22 @@ export default function LiquidPlot({
               const anchorY = yScale(position.y);
 
               const title =
-                item.name.length > 26
-                  ? `${item.name.slice(0, 25)}…`
+                item.name.length > 23
+                  ? `${item.name.slice(0, 22)}…`
                   : item.name;
 
               const subtitle =
                 `Cv ${formatNumber(item.requiredCv)} · ` +
                 `${formatNumber(item.strokePercent)}% stroke`;
 
-              const boxWidth = 196;
-              const boxHeight = 52;
+              const noiseText = formatNoise(item.noiseDBA);
 
-              // Keep the label box inside the chart while preserving
-              // its stored anchor in stroke/Cv coordinates.
+              const boxWidth = labelStyle.width;
+              const boxHeight = labelStyle.height;
+
+              const isDragging =
+                draggingCaseId === String(item.id);
+
               const boxX = Math.max(
                 plot.left + 4,
                 Math.min(
@@ -605,16 +724,34 @@ export default function LiquidPlot({
                 )
               );
 
+              const markerX = xScale(item.strokePercent);
+              const markerY = yScale(item.requiredCv);
+
+              const connectorX = Math.max(
+                boxX,
+                Math.min(boxX + boxWidth, markerX)
+              );
+
+              const connectorY = Math.max(
+                boxY,
+                Math.min(boxY + boxHeight, markerY)
+              );
+
               return (
                 <g key={`label-${item.id}`}>
                   <line
-                    x1={xScale(item.strokePercent)}
-                    y1={yScale(item.requiredCv)}
-                    x2={boxX + boxWidth / 2}
-                    y2={boxY + boxHeight / 2}
+                    x1={markerX}
+                    y1={markerY}
+                    x2={connectorX}
+                    y2={connectorY}
                     stroke={item.colour}
-                    strokeWidth={1.2}
-                    opacity={0.7}
+                    strokeWidth={1}
+                    opacity={
+                      isDragging
+                        ? 0.7
+                        : labelStyle.connectorOpacity
+                    }
+                    pointerEvents="none"
                   />
 
                   <g
@@ -632,57 +769,83 @@ export default function LiquidPlot({
                       moveLabelWithKeyboard(event, item, index)
                     }
                     style={{
-                      cursor:
-                        draggingCaseId === String(item.id)
-                          ? "grabbing"
-                          : "grab",
+                      cursor: isDragging ? "grabbing" : "grab",
                       touchAction: "none",
                       userSelect: "none",
                     }}
                   >
-                    <title>{item.name}</title>
+                    <title>
+                      {`${item.name}: Cv ${formatNumber(
+                        item.requiredCv
+                      )}, stroke ${formatNumber(
+                        item.strokePercent
+                      )}%, ${noiseText}`}
+                    </title>
 
                     <rect
                       x={boxX}
                       y={boxY}
                       width={boxWidth}
                       height={boxHeight}
-                      rx={6}
-                      fill="#ffffff"
-                      stroke={item.colour}
-                      strokeWidth={
-                        draggingCaseId === String(item.id) ? 2 : 1
+                      rx={labelStyle.radius}
+                      fill={labelStyle.background}
+                      stroke={
+                        isDragging
+                          ? item.colour
+                          : labelStyle.border
                       }
+                      strokeWidth={isDragging ? 1.5 : 1}
                     />
 
-                    <rect
-                      x={boxX}
-                      y={boxY + 8}
-                      width={4}
-                      height={boxHeight - 16}
-                      rx={2}
+                    <circle
+                      cx={boxX + 12}
+                      cy={boxY + 14}
+                      r={3}
                       fill={item.colour}
+                      pointerEvents="none"
                     />
 
                     <text
-                      x={boxX + 13}
-                      y={boxY + 20}
-                      fill="#0f172a"
-                      fontSize={13}
+                      x={boxX + 22}
+                      y={boxY + 18}
+                      fill="#334155"
+                      fontSize={labelStyle.titleSize}
                       fontWeight={600}
+                      textLength={
+                        title.length > 20
+                          ? boxWidth - 32
+                          : undefined
+                      }
+                      lengthAdjust="spacingAndGlyphs"
                       pointerEvents="none"
                     >
                       {title}
                     </text>
 
                     <text
-                      x={boxX + 13}
-                      y={boxY + 39}
-                      fill="#475569"
-                      fontSize={12}
+                      x={boxX + 10}
+                      y={boxY + 34}
+                      fill="#64748b"
+                      fontSize={labelStyle.detailSize}
+                      textLength={
+                        subtitle.length > 27
+                          ? boxWidth - 20
+                          : undefined
+                      }
+                      lengthAdjust="spacingAndGlyphs"
                       pointerEvents="none"
                     >
                       {subtitle}
+                    </text>
+
+                    <text
+                      x={boxX + 10}
+                      y={boxY + 50}
+                      fill="#64748b"
+                      fontSize={labelStyle.detailSize}
+                      pointerEvents="none"
+                    >
+                      {noiseText}
                     </text>
                   </g>
                 </g>
@@ -755,12 +918,7 @@ export default function LiquidPlot({
             >
               <strong>Cases not plotted</strong>
 
-              <ul
-                style={{
-                  margin: "6px 0 0",
-                  paddingLeft: 18,
-                }}
-              >
+              <ul style={{ margin: "6px 0 0", paddingLeft: 18 }}>
                 {unavailableCases.map((item) => (
                   <li key={item.id} style={{ marginTop: 3 }}>
                     {item.name}: {item.unavailableReason}

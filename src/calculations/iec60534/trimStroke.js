@@ -2,14 +2,19 @@
   Shared liquid-trim characteristic and Cv-to-stroke estimate.
 
   Supported:
-    - Circular-hole trims (Type H), stages 1 to 4.
-    - Explicit hole-count Arrangement in opening order.
-    - Linear hole trims (Style L) with a blank Arrangement:
-      equal counts are generated only when n0 / Rows is a
-      positive integer.
-    - Linear slotted trims (Type S, Style L), stages 1 to 4.
+    - Linear trims (Style L), Type H or S, stages 1 to 4.
+    - Non-linear circular-hole trims (Type H), stages 1 to 4,
+      with an explicit hole-count Arrangement.
 
-  Hole-trim conventions:
+  Linear-trim conventions:
+    - Cv is zero through Deadlift.
+    - Cv increases linearly from Deadlift to full Stroke.
+    - Whole-valve rated Cv is reached at full Stroke.
+    - Individual hole rows and row gaps do not alter the
+      nominal linear characteristic.
+    - Physical exposed hole area is not calculated.
+
+  Non-linear hole-trim conventions:
     - Geometry fields describe the final stage.
     - Standard liquid trims have identical stage geometry.
     - Stroke is total piston travel, including deadlift.
@@ -19,10 +24,6 @@
     - Cv is proportional to exposed final-stage hole area.
     - Whole-valve rated Cv calibrates the area exposed at Stroke.
 
-  Slotted-trim conventions:
-    - Cv is zero through Deadlift.
-    - Cv increases linearly from Deadlift to Stroke.
-
   Solver:
     - Returns the earliest travel achieving the requested Cv.
     - Zero Cv is reported at zero travel.
@@ -30,8 +31,9 @@
 
   Curve:
     - Uses the same forward characteristic as the stroke solver.
-    - Includes geometry transition points.
+    - Includes geometry transition points for non-linear holes.
     - Must be drawn with straight segments, without spline smoothing.
+    - Operating-point markers should not modify the curve.
 
   These are estimated characteristics, not manufacturer-validated
   Cv-versus-travel curves. Alpha is not applied again because
@@ -118,8 +120,7 @@ function unavailableResult(
   Interior empty entries, nonintegers and nonpositive counts
   are rejected rather than silently removed.
 
-  A nonblank invalid arrangement never receives an equal-row
-  fallback.
+  Used only by the non-linear hole-exposure model.
 */
 
 function readArrangement(trim) {
@@ -164,8 +165,6 @@ function readArrangement(trim) {
     };
   }
 
-  // Allow validated programmatic arrangements when no raw CSV
-  // arrangement is supplied. An empty array means "not supplied".
   if (
     Array.isArray(trim?.holesArray) &&
     trim.holesArray.length > 0
@@ -301,7 +300,12 @@ export function createTrimCharacteristic({
 } = {}) {
   const warnings = [];
 
-  function fail(status, messages, diagnostics = {}, model = null) {
+  function fail(
+    status,
+    messages,
+    diagnostics = {},
+    model = null
+  ) {
     return {
       status,
       model,
@@ -341,12 +345,21 @@ export function createTrimCharacteristic({
     "Deadlift",
   ]);
 
-  const model =
-    trimType === "H"
+  /*
+    Style L takes priority over physical hole exposure.
+
+    Both linear hole trims and linear slotted trims use the
+    same nominal linear relationship after deadlift.
+  */
+  const isLinearTrim =
+    style === "L" &&
+    (trimType === "H" || trimType === "S");
+
+  const model = isLinearTrim
+    ? "linear-active-stroke"
+    : trimType === "H"
       ? "exposed-area-proportional"
-      : trimType === "S" && style === "L"
-        ? "linear-active-stroke"
-        : null;
+      : null;
 
   const baseDiagnostics = {
     trimCode: trim.code ?? trim.Code ?? null,
@@ -420,14 +433,26 @@ export function createTrimCharacteristic({
     );
   }
 
+  /*
+    LINEAR MODEL
+
+    No hole-row geometry is required for the nominal linear
+    characteristic. Physical area fields remain null.
+  */
   if (model === "linear-active-stroke") {
     warnings.push(
-      "Stroke is estimated using a linear slotted-trim characteristic: zero Cv through Deadlift, then a linear increase to whole-valve rated Cv at the specified full stroke. This is not a manufacturer-validated Cv-versus-travel curve."
+      "Stroke is estimated using a nominal linear trim characteristic: zero Cv through Deadlift, then a straight-line increase to whole-valve rated Cv at the specified full stroke. This is not a manufacturer-validated Cv-versus-travel curve."
     );
+
+    if (trimType === "H") {
+      warnings.push(
+        "Style L hole trim: individual hole openings and row gaps are not used to shape the nominal linear Cv characteristic. Physical exposed hole area is not calculated by this model."
+      );
+    }
 
     if (stages > 1) {
       warnings.push(
-        "The linear slotted characteristic is applied to the complete multi-stage liquid trim. Individual stage hydraulic characteristics have not been independently modelled."
+        "The nominal linear characteristic is applied to the complete multi-stage liquid trim. Individual stage hydraulic characteristics have not been independently modelled."
       );
     }
 
@@ -462,8 +487,6 @@ export function createTrimCharacteristic({
           strokePercent: (travelMm / strokeMm) * 100,
           estimatedCv: maximumCv * fraction,
           cvCapacityPercent: fraction * 100,
-
-          // This model does not calculate physical exposed area.
           exposedAreaMm2: null,
           fullStrokeAreaMm2: null,
           fullStrokeAreaPercent: null,
@@ -472,6 +495,11 @@ export function createTrimCharacteristic({
     };
   }
 
+  /*
+    NON-LINEAR CIRCULAR-HOLE MODEL
+
+    Retains the physical row-by-row exposure calculation.
+  */
   const holeDiameterMm = readTrimNumber(trim, [
     "hydraulicDiameterNumeric",
     "dh",
@@ -496,9 +524,8 @@ export function createTrimCharacteristic({
   ]);
 
   const parsedArrangement = readArrangement(trim);
-
-  let arrangement = parsedArrangement.arrangement;
-  let arrangementSource = parsedArrangement.source;
+  const arrangement = parsedArrangement.arrangement;
+  const arrangementSource = parsedArrangement.source;
 
   if (holeDiameterMm === null || holeDiameterMm <= 0) {
     warnings.push(
@@ -532,30 +559,9 @@ export function createTrimCharacteristic({
       "Trim characteristic unavailable: the supplied Arrangement must contain positive integer hole counts in opening order, with no interior empty entries."
     );
   } else if (!arrangement) {
-    if (style !== "L") {
-      warnings.push(
-        "Trim characteristic unavailable: an explicit Arrangement is required for a non-linear hole trim. Equal rows have not been assumed."
-      );
-    } else if (
-      Number.isInteger(rowCount) &&
-      rowCount > 0 &&
-      Number.isInteger(totalHoleCount) &&
-      totalHoleCount > 0
-    ) {
-      const holesPerRow = totalHoleCount / rowCount;
-
-      if (
-        !Number.isInteger(holesPerRow) ||
-        holesPerRow <= 0
-      ) {
-        warnings.push(
-          `Trim characteristic unavailable: the linear trim has a blank Arrangement, but n0 / Rows (${totalHoleCount} / ${rowCount}) is not a positive whole number. Hole counts have not been rounded.`
-        );
-      } else {
-        arrangement = Array(rowCount).fill(holesPerRow);
-        arrangementSource = "generated-equal-rows";
-      }
-    }
+    warnings.push(
+      "Trim characteristic unavailable: an explicit Arrangement is required for a non-linear hole trim. Equal rows have not been assumed."
+    );
   }
 
   if (
@@ -666,12 +672,6 @@ export function createTrimCharacteristic({
     );
   }
 
-  if (arrangementSource === "generated-equal-rows") {
-    warnings.push(
-      `Linear hole trim: the blank Arrangement has been resolved to ${rowCount} equal rows of ${arrangement[0]} holes from n0 / Rows. The characteristic still uses circular-hole exposure, not an imposed straight line.`
-    );
-  }
-
   if (fullOpeningBeyondStrokeMm > 1e-8) {
     warnings.push(
       `Stroke geometry: all rows become fully uncovered at ${allRowsFullyOpenTravelMm.toFixed(4)} mm, ${fullOpeningBeyondStrokeMm.toFixed(4)} mm beyond the specified stroke. Stored dimensions have not been adjusted; rated Cv is normalized against exposed area at the specified full stroke.`
@@ -741,12 +741,12 @@ export function createTrimCharacteristic({
 /*
   Produce serializable curve points for charts and exports.
 
-  In addition to uniform stroke samples, include:
+  Includes:
     - Zero travel.
     - Deadlift.
     - Full stroke.
-    - Samples across every circular-hole row opening.
-    - Exact row start and fully-open boundaries.
+    - Uniform stroke samples.
+    - Circular-hole opening transitions for non-linear trims.
 
   Draw points in their returned order with linear segments.
 */
@@ -776,6 +776,7 @@ export function calculateTrimCurve({
 
   // Sampling changes display resolution, not the model.
   const requestedSamples = readNumber(sampleCount);
+
   const intervals = Math.max(
     2,
     Math.min(
@@ -891,9 +892,11 @@ export function calculateTrimStroke({
 
   if (characteristic.model === "linear-active-stroke") {
     if (caseCv > 0) {
-      travelMm =
+      travelMm = Math.min(
+        strokeMm,
         deadliftMm +
-        (caseCv / maximumCv) * (strokeMm - deadliftMm);
+          (caseCv / maximumCv) * (strokeMm - deadliftMm)
+      );
     }
   } else {
     targetAreaMm2 =
@@ -903,9 +906,8 @@ export function calculateTrimStroke({
     if (caseCv > 0) {
       let lowerTravelMm = deadliftMm;
 
-      // Once all rows are open, further travel cannot add area.
-      // Keeping the upper bound here also preserves the earliest
-      // rated-Cv travel when capacity is reached before Stroke.
+      // Preserve earliest rated-Cv travel if all rows are
+      // fully open before the specified full stroke.
       let upperTravelMm =
         characteristic.diagnostics.ratedCapacityFirstTravelMm;
 
@@ -913,7 +915,6 @@ export function calculateTrimStroke({
         const midpointMm =
           (lowerTravelMm + upperTravelMm) / 2;
 
-        // Stop when floating-point precision prevents refinement.
         if (
           midpointMm === lowerTravelMm ||
           midpointMm === upperTravelMm
