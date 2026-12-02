@@ -145,7 +145,7 @@ export default function ProcessCasesPanel({
                   <option value="kgh">kg/h</option>
                   <option value="teh">te/h</option>
                   <option value="lbh">lb/h</option>
-                  <option value="kgs">kg/s</option>
+                  <option value="kg/s">kg/s</option>
                 </select>
               </div>
 
